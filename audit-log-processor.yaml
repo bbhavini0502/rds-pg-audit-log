@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Automated PostgreSQL audit log extraction and analysis.
+  Extracts audit logs from Amazon RDS for PostgreSQL or Aurora PostgreSQL-Compatible Edition,
+  converts them to structured CSV, and stores them in Amazon S3.
+
+Parameters:
+  ClusterName:
+    Type: String
+    Description: Name of your RDS or Aurora PostgreSQL cluster
+  BucketName:
+    Type: String
+    Description: S3 bucket name for storing structured audit log CSVs
+
+Resources:
+  AuditLogBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 365
+                StorageClass: GLACIER
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuditLogProcessorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${BucketName}'
+                  - !Sub 'arn:aws:s3:::${BucketName}/*'
+
+  AuditLogProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-log-processor'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          TARGET_BUCKET: !Ref BucketName
+      Code:
+        ZipFile: |
+          import base64, gzip, json, io, csv, re, traceback, os
+          import boto3
+          from datetime import datetime
+          from botocore.exceptions import ClientError
+
+          s3 = boto3.client('s3')
+          TARGET_BUCKET = os.environ['TARGET_BUCKET']
+          PREFIX = 'audit_logs/'
+          HEADERS = ['timestamp', 'log_level', 'user', 'database', 'action',
+                     'object_type', 'object_name', 'query']
+
+          def parse(ev):
+              msg = ev.get('message', '')
+              if 'AUDIT:' not in msg:
+                  return None
+              ts = datetime.fromtimestamp(ev.get('timestamp', 0) / 1000.0).isoformat()
+              d = {'timestamp': ts, 'log_level': 'INFO', 'user': 'unknown',
+                   'database': 'unknown', 'action': 'unknown',
+                   'object_type': 'unknown', 'object_name': 'unknown', 'query': ''}
+              m = re.search(r'(\w+)@(\w+):', msg)
+              if m:
+                  d['user'], d['database'] = m.group(1), m.group(2)
+              a = re.search(
+                  r'AUDIT:\s+([^,]+),([^,]+),([^,]+),([^,]+),'
+                  r'([^,]+),([^,]+),([^,]+),(.*?)(?:,<none>|$)', msg)
+              if a:
+                  d['action'] = a.group(4)
+                  d['object_type'] = a.group(6)
+                  d['object_name'] = a.group(7)
+                  d['query'] = a.group(8).strip('"')
+              if d['action'] in ['unknown', 'WRITE']:
+                  for x in ['SELECT', 'INSERT', 'UPDATE', 'DELETE',
+                            'CREATE', 'ALTER', 'DROP']:
+                      if x in msg:
+                          d['action'] = x
+                          break
+              return d
+
+          def lambda_handler(event, context):
+              try:
+                  if 'awslogs' not in event:
+                      return {'statusCode': 400, 'body': 'Invalid event format'}
+                  data = json.loads(gzip.decompress(
+                      base64.b64decode(event['awslogs']['data'])))
+                  rows = [p for e in data['logEvents'] if (p := parse(e))]
+                  if not rows:
+                      return {'statusCode': 200, 'body': 'No audit logs to process'}
+                  key = f"{PREFIX}{datetime.now().strftime('%Y/%m/%d/')}audit_logs_daily.csv"
+                  buf = io.StringIO()
+                  w = csv.DictWriter(buf, fieldnames=HEADERS)
+                  try:
+                      ex = s3.get_object(Bucket=TARGET_BUCKET, Key=key)['Body'].read().decode()
+                      if not ex.endswith('\n'):
+                          ex += '\n'
+                  except ClientError as e:
+                      if e.response['Error']['Code'] == 'NoSuchKey':
+                          ex = ''
+                          w.writeheader()
+                      else:
+                          raise
+                  for r in rows:
+                      w.writerow(r)
+                  s3.put_object(
+                      Bucket=TARGET_BUCKET, Key=key,
+                      Body=ex + buf.getvalue(), ContentType='text/csv')
+                  return {'statusCode': 200, 'body': f"Processed {len(rows)} entries"}
+              except Exception as e:
+                  print(f"Error: {e}")
+                  traceback.print_exc()
+                  raise
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AuditLogProcessor
+      Action: lambda:InvokeFunction
+      Principal: !Sub 'logs.${AWS::Region}.amazonaws.com'
+      SourceArn: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/rds/cluster/${ClusterName}/postgresql:*'
+
+  SubscriptionFilter:
+    Type: AWS::Logs::SubscriptionFilter
+    DependsOn: LambdaInvokePermission
+    Properties:
+      LogGroupName: !Sub '/aws/rds/cluster/${ClusterName}/postgresql'
+      FilterPattern: 'AUDIT'
+      DestinationArn: !GetAtt AuditLogProcessor.Arn
+
+Outputs:
+  AuditLogBucketName:
+    Description: S3 bucket containing structured audit logs
+    Value: !Ref AuditLogBucket
+  LambdaFunctionName:
+    Description: Lambda function processing audit logs
+    Value: !Ref AuditLogProcessor
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt AuditLogProcessor.Arn
